@@ -1,0 +1,11 @@
+.git
+.aws
+.codex
+.agents
+.env
+.venv
+.userbenchmark
+.benchmarks
+build
+**/__pycache__
+**/.data

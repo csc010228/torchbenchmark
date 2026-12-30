@@ -1,0 +1,24 @@
+services:
+  torchbench:
+    image: csc/torchbenchmark:mem
+    container_name: torchbenchmark
+    build:
+      context: .
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-${http_proxy:-}}
+        HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
+        NO_PROXY: ${NO_PROXY:-${no_proxy:-}}
+        PIP_INDEX_URL:
+      secrets:
+        - HF_TOKEN
+    gpus: all
+    ipc: host
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./.userbenchmark:/workspace/torchbenchmark/.userbenchmark
+
+secrets:
+  HF_TOKEN:
+    environment: HF_TOKEN

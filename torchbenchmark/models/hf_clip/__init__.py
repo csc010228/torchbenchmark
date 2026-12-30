@@ -1,11 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # This software may be used and distributed according to the terms of the GNU General Public License version 3.
 
-import requests
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+from torchvision.datasets.utils import download_url
 from transformers import CLIPModel, CLIPProcessor
 
 from ...util.model import BenchmarkModel
@@ -45,8 +47,10 @@ class Model(BenchmarkModel):
             self.device
         )
         processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-        url = "http://images.cocodataset.org/val2017/000000039769.jpg"
-        image = Image.open(requests.get(url, stream=True).raw)
+        url = "https://s3.amazonaws.com/images.cocodataset.org/val2017/000000039769.jpg"
+        cache = Path(torch.hub.get_dir())
+        download_url(url, cache)
+        image = Image.open(cache / Path(url).name)
         text = "the dog is here"
         images = [image] * self.batch_size
         texts = [text] * self.batch_size
