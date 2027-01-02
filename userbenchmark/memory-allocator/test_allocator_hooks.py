@@ -205,10 +205,16 @@ class TestAllocatorHooks(unittest.TestCase):
         )
         model = _Model("train")
         benchmark = SimpleNamespace(
-            run_contexts=[], model=model.model, optimizer=model.opt,
+            name="tiny",
+            run_contexts=[],
+            model=model.model,
+            optimizer=model.opt,
             batch_size=model.batch_size,
-            train_dataloader=None, accelerator=None, next_batch=lambda: None,
-            run_forward=lambda batch: model.forward(), run_backward=model.backward,
+            train_dataloader=None,
+            accelerator=None,
+            next_batch=lambda: None,
+            run_forward=lambda batch: model.forward(),
+            run_backward=model.backward,
             run_optimizer_step=model.optimizer_step,
         )
         cls = distributed.MemoryAllocatorTrainer
@@ -247,6 +253,7 @@ class TestAllocatorHooks(unittest.TestCase):
             )
             instance.measure()
             report = json.loads(output.with_name("memory.rank7.json").read_text())
+            self.assertEqual(report["model"], "tiny")
             self.assertEqual(report["rank"], 7)
             self.assertEqual(report["local_rank"], 1)
             self.assertEqual(report["world_size"], 8)

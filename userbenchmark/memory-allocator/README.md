@@ -97,3 +97,21 @@ python run_benchmark.py memory-allocator -m resnet50 -t train \
 回调可能在不同线程执行，需要自行同步共享状态，避免重入 PyTorch 或让 C++ 异常
 跨过 C 接口。事件反映主机端调用顺序，不会等待 GPU 完成。逐算子和逐 Tensor
 回调会增加运行开销，建议只导出需要的符号。
+
+### 分布式通信
+
+在 `tb_operator_begin` 和 `tb_operator_end` 之间，通过 `tb_tensor_input` 和
+`tb_tensor_output` 查看通信缓冲区。以下是 PyTorch 2.11 中观察到的调用顺序。
+算子名和参数顺序可能随 PyTorch 版本或后端变化。
+
+| 算子 | Tensor 参数顺序 | 返回的 Tensor |
+| --- | --- | --- |
+| `c10d.allreduce_.default`、`c10d.broadcast_.default` | 原地更新的缓冲区 | 同一缓冲区 |
+| `c10d._allgather_base_.default` | 完整参数缓冲区、本地分片 | 完整参数缓冲区 |
+| `c10d._reduce_scatter_base_.default` | 本地梯度分片、待归约的梯度 | 本地梯度分片 |
+
+FSDP 的 AllGather 和 ReduceScatter 都把目标缓冲区作为第一个参数传入，
+因此它也会触发 `tb_tensor_input`。发送和接收 Tensor 可能共享 `storage`，
+可以结合 `data`、`nbytes` 和形状判断各自使用的区域。
+`tb_operator_end` 仅表示主机端调用返回。异步 NCCL 通信可能仍在使用缓冲区，
+请勿据此提前释放或复用显存。

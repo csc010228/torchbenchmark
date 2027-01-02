@@ -17,6 +17,7 @@ allocator_benchmark = importlib.import_module("userbenchmark.memory-allocator")
 class ArgumentError(Exception):
     pass
 
+
 class _RaisingParser(argparse.ArgumentParser):
     def error(self, message: str):
         raise ArgumentError(message)
@@ -74,9 +75,13 @@ class MemoryAllocatorTrainer(Trainer):
         # 多机共享目录时，只有全局 rank 在所有节点间唯一。
         output = path.with_name(f"{path.stem}.rank{self.rank}.json")
         gpu = torch.cuda.get_device_properties(self.local_rank)
+        # A shared adapter may expose several models from the same module.
+        model_name = getattr(self.e2e_benchmark, "name", None)
+        if not isinstance(model_name, str) or not model_name:
+            model_name = self.model_class.__module__.rsplit(".", 1)[-1]
         return allocator_benchmark.memory_report(
             output,
-            self.model_class.__module__.split(".")[-1],
+            model_name,
             self.e2e_benchmark.batch_size,
             self.DEFAULT_MEASURE_ITERATIONS,
             device=f"cuda:{self.local_rank}",
