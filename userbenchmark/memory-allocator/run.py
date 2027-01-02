@@ -1,6 +1,8 @@
 import argparse
+import importlib
 import sys
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 from pathlib import Path
@@ -90,10 +92,32 @@ def parse_args(args: List[str]):
         type=str, 
         help="The default output json file.",
     )
+    parser.add_argument(
+        "--memory-consume-output",
+        type=Path,
+        metavar="PATH",
+        help="Write memory metrics to this JSON file and a CUDA snapshot alongside it.",
+    )
     args = parser.parse_args(args)
+    if args.memory_consume_output is not None:
+        if args.iterations <= 0:
+            parser.error("--memory-consume-output requires at least one iteration")
+        args.memory_consume_output = args.memory_consume_output.with_suffix(".json")
+        if args.output and (
+            Path(args.output).with_suffix(".json").resolve()
+            == args.memory_consume_output.resolve()
+        ):
+            parser.error("--output and --memory-consume-output must use different files")
     return args
 
-def run_model_with_memory_allocator(model_cfg: TorchBenchModelConfig, warmup_iterations: int, iterations: int, verbose: bool = False) -> Tuple[List[IterationEventPairs], ...]:
+
+def run_model_with_memory_allocator(
+    model_cfg: TorchBenchModelConfig,
+    warmup_iterations: int,
+    iterations: int,
+    verbose: bool = False,
+    memory_consume_output: Optional[Path] = None,
+) -> Tuple[List[IterationEventPairs], ...]:
     model = load_model_with_memory_allocator(model_cfg)
 
     # 进行 warmup
@@ -105,10 +129,26 @@ def run_model_with_memory_allocator(model_cfg: TorchBenchModelConfig, warmup_ite
 
     # 实际运行
     iteration_event_pairs: List[IterationEventPairs] = []
-    for iteration in range(iterations):
-        if verbose:
-            print(f"[iteration {iteration}/{iterations}] Running {model_cfg}")
-        iteration_event_pairs.append(run_model_train_with_memory_allocator(model))
+
+    memory = nullcontext()
+    if memory_consume_output is not None:
+        consume = importlib.import_module("userbenchmark.memory-consume.run")
+        memory = consume.memory_report(
+            memory_consume_output,
+            model_cfg.name,
+            model.batch_size,
+            iterations,
+            test=model_cfg.test,
+            device=model_cfg.device,
+        )
+
+    with memory as sample:
+        for iteration in range(iterations):
+            if verbose:
+                print(f"[iteration {iteration}/{iterations}] Running {model_cfg}")
+            iteration_event_pairs.append(run_model_train_with_memory_allocator(model))
+            if sample is not None:
+                sample()
 
     return (warmup_iteration_event_pairs, iteration_event_pairs)
 
@@ -138,7 +178,13 @@ def run(args: List[str]):
         torch.cuda.memory.change_current_allocator(torch.cuda.memory.CUDAPluggableAllocator(str(args.allocator), args.malloc_func, args.free_func))
 
     # 运行模型
-    warmup_iteration_event_pairs, iteration_event_pairs = run_model_with_memory_allocator(model_cfg, args.warmup_iterations, args.iterations, args.verbose)
+    warmup_iteration_event_pairs, iteration_event_pairs = run_model_with_memory_allocator(
+        model_cfg,
+        args.warmup_iterations,
+        args.iterations,
+        args.verbose,
+        args.memory_consume_output,
+    )
 
     # 等待设备执行结束
     torch.cuda.synchronize()

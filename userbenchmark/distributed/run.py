@@ -1,6 +1,8 @@
+import os
 from typing import List
 
 import torch
+import torch.distributed as dist
 from torchbenchmark.util.distributed.submit import (
     get_init_file,
     parse_args,
@@ -28,19 +30,17 @@ def run(args: List[str]):
         result = slurm_run(args, model_args)
     elif args.scheduler == "local":
         result = local_run(args, model_args)
+        if result is None:
+            return
     else:
         raise ValueError(f"Unsupported scheduler: {args.scheduler}")
-
-    version = (
-        torch.version.git_version
-        if hasattr(torch.version, "git_verison")
-        else "Internal"
-    )
 
     # dump the output file
     output = {
         "name": BM_NAME,
-        "environ": {"pytorch_git_version": version},
+        "environ": {
+            "pytorch_git_version": getattr(torch.version, "git_version", "Internal")
+        },
         "args": vars(args),
         "metrics": gen_metrics_from_result(result),
     }
@@ -48,11 +48,22 @@ def run(args: List[str]):
 
 
 def local_run(args, model_args):
-    # TODO: Currently this does nothing but to support the path for "--scheduler local"
-    print(
-        "Current local run is not implemented, use '--scheduler slurm'. Skipping local run."
-    )
-    return []
+    if "LOCAL_RANK" not in os.environ:
+        raise RuntimeError("Launch --scheduler local with torchrun")
+
+    args.dist_url = "env://"
+    args.ngpus = int(os.environ["LOCAL_WORLD_SIZE"])
+    args.nodes = int(os.environ["WORLD_SIZE"]) // args.ngpus
+    args.extra_args = model_args
+    trainer = TrainerWrapper(args, model_args).create_trainer()
+    try:
+        result = trainer.measure()
+        # Only rank 0 writes the aggregate timing report. Snapshots stay local.
+        results = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
+        dist.gather_object(result, results, dst=0)
+        return results
+    finally:
+        trainer.teardown()
 
 
 def slurm_run(args, model_args):

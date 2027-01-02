@@ -1,7 +1,8 @@
-import os
 import argparse
-from pathlib import Path
+import importlib
 import os
+import socket
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -60,6 +61,31 @@ class MemoryAllocatorTrainer(Trainer):
 
         self.rank = dist.get_rank()
 
+    def _memory_context(self):
+        path = self.memory_consume_output
+        if path is None:
+            return super()._memory_context()
+
+        # 多机共享目录时，只有全局 rank 在所有节点间唯一。
+        output = path.with_name(f"{path.stem}.rank{self.rank}.json")
+        gpu = torch.cuda.get_device_properties(self.local_rank)
+        consume = importlib.import_module("userbenchmark.memory-consume.run")
+        return consume.memory_report(
+            output,
+            self.model_class.__module__.split(".")[-1],
+            self.e2e_benchmark.batch_size,
+            self.DEFAULT_MEASURE_ITERATIONS,
+            metadata={
+                "rank": self.rank,
+                "local_rank": self.local_rank,
+                "world_size": dist.get_world_size(),
+                "hostname": socket.gethostname(),
+                "gpu": gpu.name,
+                "gpu_uuid": str(gpu.uuid),
+                "distributed": self.args.distributed,
+            },
+        )
+
     def extract_model_args(self):
         """
         Extract known args from model_args list, remove them from model_args,
@@ -71,6 +97,7 @@ class MemoryAllocatorTrainer(Trainer):
         parser.add_argument("-ff",  "--free-func",    type=str,  default=None)
         parser.add_argument("-b",   "--batch-size",   type=int,  default=None)
         parser.add_argument("-i",   "--iterations",   type=int,  default=None)
+        parser.add_argument("--memory-consume-output", type=Path)
 
         parsed, self.model_args = parser.parse_known_args(self.model_args)
 
@@ -93,8 +120,11 @@ class MemoryAllocatorTrainer(Trainer):
         self.malloc_func  = parsed.malloc_func
         self.free_func    = parsed.free_func
         self.batch_size   = parsed.batch_size
-        if parsed.iterations:
-            self.DEFAULT_MEASURE_ITERATIONS   = parsed.iterations
+        self.memory_consume_output = parsed.memory_consume_output
+        if parsed.iterations is not None:
+            if parsed.iterations < 1:
+                raise ArgumentError("--iterations must be positive")
+            self.DEFAULT_MEASURE_ITERATIONS = parsed.iterations
 
 
 class OriginalTrainer(MemoryAllocatorTrainer):

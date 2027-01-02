@@ -1,4 +1,5 @@
 import os
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from statistics import stdev
@@ -82,6 +83,9 @@ class Trainer:
         else:
             raise ValueError(f"Unrecognized distributed training mode {self.mode}")
 
+    def _memory_context(self):
+        return nullcontext()
+
     def measure(self):
         niters = self.DEFAULT_MEASURE_ITERATIONS
         # TODO: using dummy data for now to rule out dataloader delays
@@ -108,7 +112,7 @@ class Trainer:
         events_pre_bwd = [Event(enable_timing=True) for _ in range(niters)]
         events_pre_opt = [Event(enable_timing=True) for _ in range(niters)]
         events_post_opt = [Event(enable_timing=True) for _ in range(niters)]
-        with nested(*self.e2e_benchmark.run_contexts):
+        with nested(*self.e2e_benchmark.run_contexts), self._memory_context() as sample:
             for i in range(niters):
                 events_pre_fwd[i].record()
                 loss = self.e2e_benchmark.run_forward(batch)
@@ -120,6 +124,8 @@ class Trainer:
                 self.e2e_benchmark.run_optimizer_step()
 
                 events_post_opt[i].record()
+                if sample is not None:
+                    sample()
 
         # wait for all pending CUDA ops to finish
         torch.cuda.synchronize(device=self.local_rank)
@@ -135,17 +141,17 @@ class Trainer:
         ]
 
         mean_fwd = float(sum(delays_fwd)) / len(delays_fwd)
-        stdev_fwd = stdev(delays_fwd)
+        stdev_fwd = stdev(delays_fwd) if niters > 1 else 0.0
         mean_bwd = float(sum(delays_bwd)) / len(delays_bwd)
-        stdev_bwd = stdev(delays_bwd)
+        stdev_bwd = stdev(delays_bwd) if niters > 1 else 0.0
         mean_opt = float(sum(delays_opt)) / len(delays_opt)
-        stdev_opt = stdev(delays_opt)
+        stdev_opt = stdev(delays_opt) if niters > 1 else 0.0
         iter_time = events_pre_fwd[0].elapsed_time(events_post_opt[-1]) / niters
 
         # write results
         delay_dir = f"{self.args.job_dir}/delay"
         Path(delay_dir).mkdir(parents=True, exist_ok=True)
-        fout = open(f"{delay_dir}/{name}.log", "w")
+        fout = open(f"{delay_dir}/{name}.rank{self.rank}.log", "w")
         fout.write(
             f"{mean_fwd:.2f}, {stdev_fwd:.2f}, "
             f"{mean_bwd:.2f}, {stdev_bwd:.2f}, "

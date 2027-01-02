@@ -121,7 +121,9 @@ class TrainerWrapper:
 
     def __call__(self):
         self._setup_gpu_args()
+        return self.create_trainer().measure()
 
+    def create_trainer(self):
         pos = self.args.model.rfind(".")
         module = importlib.import_module(self.args.model[:pos])
         model_class = getattr(module, self.args.model[(pos + 1) :])
@@ -130,9 +132,7 @@ class TrainerWrapper:
         module = importlib.import_module(self.args.trainer[:pos])
         trainer_class = getattr(module, self.args.trainer[(pos + 1) :])
 
-        return trainer_class(
-            self.args, model_class, model_args=self.model_args
-        ).measure()
+        return trainer_class(self.args, model_class, model_args=self.model_args)
 
     def checkpoint(self):
         self.args.dist_url = get_init_file(self.args).as_uri()
