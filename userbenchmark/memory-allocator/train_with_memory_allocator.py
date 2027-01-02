@@ -1,161 +1,110 @@
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import partial
+from time import perf_counter
+from typing import Optional
+
 import torch
-from dataclasses import dataclass
 
 from ..utils import add_path, REPO_PATH
 
 with add_path(REPO_PATH):
+    from torchbenchmark.util.env_check import is_staged_train_test
     from torchbenchmark.util.experiment.instantiator import (
         load_model,
         TorchBenchModelConfig,
     )
-    from torchbenchmark.util.model import (
-        BenchmarkModel
-    )
-    from torchbenchmark.util.extra_args import (
-        TEST_STAGE
-    )
-    from torchbenchmark.util.env_check import (
-        is_staged_train_test
-    )
+    from torchbenchmark.util.extra_args import TEST_STAGE
+    from torchbenchmark.util.memory_allocator import AllocatorHooks
+    from torchbenchmark.util.model import BenchmarkModel
+
 
 @dataclass
 class EventPair:
-    start_event: torch.cuda.Event = None
-    end_event: torch.cuda.Event = None
+    start_event: Optional[torch.cuda.Event] = None
+    end_event: Optional[torch.cuda.Event] = None
+    cpu_elapsed_ms: float = 0.0
+
+    def elapsed_time(self) -> float:
+        # Eval and models without an optimizer skip entire stages.
+        if self.start_event is None:
+            return self.cpu_elapsed_ms
+        return self.start_event.elapsed_time(self.end_event)
+
 
 @dataclass
 class IterationEventPairs:
-    all_event_pair: EventPair = None
-    forward_event_pair: EventPair = None
-    backward_event_pair: EventPair = None
-    optimize_event_pair: EventPair = None
-
-iteration_event_pairs: IterationEventPairs = None
-
-class AllRange:
-    def __enter__(self):
-        global iteration_event_pairs
-        iteration_event_pairs.all_event_pair.start_event.record()
-        return self
-        
-    def __exit__(self, exc_type, exc_value, traceback):
-        global iteration_event_pairs
-        iteration_event_pairs.all_event_pair.end_event.record()
-        
-
-class ForwardRange:
-    def __enter__(self):
-        global iteration_event_pairs
-        iteration_event_pairs.forward_event_pair.start_event.record()
-        return self
-        
-    def __exit__(self, exc_type, exc_value, traceback):
-        global iteration_event_pairs
-        iteration_event_pairs.forward_event_pair.end_event.record()
-        
-
-class BackwardRange:
-    def __enter__(self):
-        global iteration_event_pairs
-        iteration_event_pairs.backward_event_pair.start_event.record()
-        return self
-        
-    def __exit__(self, exc_type, exc_value, traceback):
-        global iteration_event_pairs
-        iteration_event_pairs.backward_event_pair.end_event.record()
-        
-
-class OptimizerRange:
-    def __enter__(self):
-        global iteration_event_pairs
-        iteration_event_pairs.optimize_event_pair.start_event.record()
-        return self
-        
-    def __exit__(self, exc_type, exc_value, traceback):
-        global iteration_event_pairs
-        iteration_event_pairs.optimize_event_pair.end_event.record()
+    all_event_pair: EventPair = field(default_factory=EventPair)
+    forward_event_pair: EventPair = field(default_factory=EventPair)
+    backward_event_pair: EventPair = field(default_factory=EventPair)
+    optimize_event_pair: EventPair = field(default_factory=EventPair)
 
 
-def load_model_with_memory_allocator(config: TorchBenchModelConfig) -> BenchmarkModel:
-    """
-    根据配置加载带有不同阶段计数器的模型实例
-    这个模型实例后续运行时会在本进程中运行
+_current_events = ContextVar("allocator_iteration_events")
 
-    Args:
-        config (TorchBenchModelConfig): 模型配置
 
-    Returns:
-        BenchmarkModel: 加载出来的模型实例
-    """
+@contextmanager
+def _record(name, use_cuda):
+    pair = getattr(_current_events.get(), f"{name}_event_pair")
+    if not use_cuda:
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            pair.cpu_elapsed_ms = (perf_counter() - start) * 1000
+        return
+
+    pair.start_event = torch.cuda.Event(enable_timing=True)
+    pair.end_event = torch.cuda.Event(enable_timing=True)
+    pair.start_event.record()
+    try:
+        yield
+    finally:
+        pair.end_event.record()
+
+
+def load_model_with_memory_allocator(
+    config: TorchBenchModelConfig, hooks: Optional[AllocatorHooks] = None
+) -> BenchmarkModel:
     model = load_model(config)
-
-    model.add_context(AllRange, TEST_STAGE.ALL)
-    model.add_context(ForwardRange, TEST_STAGE.FORWARD)
-    model.add_context(BackwardRange, TEST_STAGE.BACKWARD)
-    model.add_context(OptimizerRange, TEST_STAGE.OPTIMIZER)
-
+    use_cuda = torch.device(config.device).type == "cuda"
+    model.add_context(partial(_record, "all", use_cuda), TEST_STAGE.ALL)
+    # BenchmarkModel.invoke() runs eval inside ALL, without staged train contexts.
+    stages = {"forward": TEST_STAGE.ALL}
+    if model.test == "train":
+        stages = {
+            "forward": TEST_STAGE.FORWARD,
+            "backward": TEST_STAGE.BACKWARD,
+            "optimize": TEST_STAGE.OPTIMIZER,
+        }
+    for name, stage in stages.items():
+        model.add_context(partial(_record, name, use_cuda), stage)
+        if hooks is not None:
+            model.add_context(partial(hooks.stage, name), stage)
     return model
 
-def run_model_train_with_memory_allocator(model: BenchmarkModel) -> IterationEventPairs:
-    """
-    执行一个迭代的模型分阶段训练过程，并收集每个阶段的时间开销（单位：纳秒）
 
-    Args:
-        model (BenchmarkModel): 需要运行分阶段训练流程的模型实例。
+def run_model_train_with_memory_allocator(
+    model: BenchmarkModel,
+    hooks: Optional[AllocatorHooks] = None,
+    index: int = 0,
+    phase: str = "measure",
+) -> IterationEventPairs:
+    """Time one staged training or evaluation iteration in milliseconds."""
+    if not isinstance(model, BenchmarkModel):
+        raise ValueError(f"Expected BenchmarkModel, get type: {type(model)}")
+    if model.test == "train":
+        if not is_staged_train_test(model) or getattr(model, "train", None) is not None:
+            raise ValueError(f"Model {model.name} does not support staged train test.")
+    elif model.test != "eval":
+        raise ValueError(f"Expected train or eval, got {model.test}")
 
-    Returns:
-        IterationEventPairs: 
-            返回包含训练各阶段的起始和结束 event：
-
-    Raises:
-        ValueError:
-            - model 不是 BenchmarkModel 实例
-            - model.test 不是 "train"
-            - 模型不支持 staged train
-            - 模型定义了自带的 train 方法（与 staged 模式冲突）
-    """
-    if not (isinstance(model, BenchmarkModel)):
-        raise ValueError(
-            f"Expected BenchmarkModel, get type: {type(model)}"
-        )
-    
-    if model.test != "train":
-        raise ValueError(
-            f"Expected train model, get test type: {model.test}"
-        )
-    
-    if not is_staged_train_test(model):
-        raise ValueError(
-            f"Model {model.name} does not support staged train test."
-        )
-    
-    if getattr(model, "train", None) != None:
-        raise ValueError(
-            f"Model {model.name} already has train method defined."
-        )
-
-    global iteration_event_pairs
-    iteration_event_pairs = IterationEventPairs(
-        all_event_pair=EventPair(
-            start_event=torch.cuda.Event(enable_timing=True), 
-            end_event=torch.cuda.Event(enable_timing=True)
-        ),
-        forward_event_pair=EventPair(
-            start_event=torch.cuda.Event(enable_timing=True), 
-            end_event=torch.cuda.Event(enable_timing=True)
-        ),
-        backward_event_pair=EventPair(
-            start_event=torch.cuda.Event(enable_timing=True), 
-            end_event=torch.cuda.Event(enable_timing=True)
-        ),
-        optimize_event_pair=EventPair(
-            start_event=torch.cuda.Event(enable_timing=True), 
-            end_event=torch.cuda.Event(enable_timing=True)
-        ),
-    )
-    
-    # 运行训练任务
-    # 会执行 BenchmarkModel 的 _invoke_staged_train_test() 方法
-    model.invoke()
-
-    return iteration_event_pairs
+    events = IterationEventPairs()
+    token = _current_events.set(events)
+    try:
+        with hooks.iteration(index, phase, model.test) if hooks else nullcontext():
+            model.invoke()
+    finally:
+        _current_events.reset(token)
+    return events

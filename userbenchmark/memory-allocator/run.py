@@ -1,35 +1,51 @@
 import argparse
-import importlib
-import sys
 import json
+import sys
 from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import List, Optional, Tuple
+
 import torch
-from dataclasses import asdict
 
-from ..utils import add_path, dump_output, get_output_dir, get_output_json, REPO_PATH
+from ..utils import add_path, dump_output, get_output_json, REPO_PATH
 
-from .train_with_memory_allocator import IterationEventPairs, load_model_with_memory_allocator, run_model_train_with_memory_allocator
+from . import add_memory_args, DEFAULT_MAX_ENTRIES, memory_report
+from .train_with_memory_allocator import (
+    IterationEventPairs,
+    load_model_with_memory_allocator,
+    run_model_train_with_memory_allocator,
+)
 
 with add_path(REPO_PATH):
     from torchbenchmark.util.experiment.instantiator import (
         list_models,
         TorchBenchModelConfig,
     )
+    from torchbenchmark.util.memory_allocator import AllocatorHooks, install_allocator
 
 BM_NAME = "memory-allocator"
 DEFAULT_WARNUP_ITERATIONS = 3
 DEFAULT_ITERATIONS = 15
 DEFAULT_BATCH_SIZE = 4
 
+
 @dataclass
 class IterationDuration:
-    all: int
-    forward: int
-    backward: int
-    optimize: int
+    all: float
+    forward: float
+    backward: float
+    optimize: float
+
+    @classmethod
+    def from_events(cls, events: IterationEventPairs):
+        return cls(
+            all=events.all_event_pair.elapsed_time(),
+            forward=events.forward_event_pair.elapsed_time(),
+            backward=events.backward_event_pair.elapsed_time(),
+            optimize=events.optimize_event_pair.elapsed_time(),
+        )
+
 
 def parse_args(args: List[str]):
     parser = argparse.ArgumentParser()
@@ -92,12 +108,7 @@ def parse_args(args: List[str]):
         type=str, 
         help="The default output json file.",
     )
-    parser.add_argument(
-        "--memory-consume-output",
-        type=Path,
-        metavar="PATH",
-        help="Write memory metrics to this JSON file and a CUDA snapshot alongside it.",
-    )
+    add_memory_args(parser)
     args = parser.parse_args(args)
     if args.memory_consume_output is not None:
         if args.iterations <= 0:
@@ -117,36 +128,45 @@ def run_model_with_memory_allocator(
     iterations: int,
     verbose: bool = False,
     memory_consume_output: Optional[Path] = None,
+    hooks: Optional[AllocatorHooks] = None,
+    *,
+    save_snapshot: bool = True,
+    max_snapshot_entries: int = DEFAULT_MAX_ENTRIES,
 ) -> Tuple[List[IterationEventPairs], ...]:
-    model = load_model_with_memory_allocator(model_cfg)
+    model = load_model_with_memory_allocator(model_cfg, hooks)
 
     # 进行 warmup
     warmup_iteration_event_pairs: List[IterationEventPairs] = []
     for warmup_iteration in range(warmup_iterations):
         if verbose:
             print(f"[warmup iteration {warmup_iteration}/{warmup_iterations}] Running {model_cfg}")
-        warmup_iteration_event_pairs.append(run_model_train_with_memory_allocator(model))
+        warmup_iteration_event_pairs.append(
+            run_model_train_with_memory_allocator(model, hooks, warmup_iteration, "warmup")
+        )
 
     # 实际运行
     iteration_event_pairs: List[IterationEventPairs] = []
 
     memory = nullcontext()
     if memory_consume_output is not None:
-        consume = importlib.import_module("userbenchmark.memory-consume.run")
-        memory = consume.memory_report(
+        memory = memory_report(
             memory_consume_output,
             model_cfg.name,
             model.batch_size,
             iterations,
             test=model_cfg.test,
             device=model_cfg.device,
+            save_snapshot=save_snapshot,
+            max_entries=max_snapshot_entries,
         )
 
     with memory as sample:
         for iteration in range(iterations):
             if verbose:
                 print(f"[iteration {iteration}/{iterations}] Running {model_cfg}")
-            iteration_event_pairs.append(run_model_train_with_memory_allocator(model))
+            iteration_event_pairs.append(
+                run_model_train_with_memory_allocator(model, hooks, iteration, "measure")
+            )
             if sample is not None:
                 sample()
 
@@ -174,8 +194,7 @@ def run(args: List[str]):
     )
 
     # 启动指定的 memory allocator
-    if args.allocator:
-        torch.cuda.memory.change_current_allocator(torch.cuda.memory.CUDAPluggableAllocator(str(args.allocator), args.malloc_func, args.free_func))
+    hooks = install_allocator(args.allocator, args.malloc_func, args.free_func)
 
     # 运行模型
     warmup_iteration_event_pairs, iteration_event_pairs = run_model_with_memory_allocator(
@@ -184,29 +203,22 @@ def run(args: List[str]):
         args.iterations,
         args.verbose,
         args.memory_consume_output,
+        hooks,
+        save_snapshot=not args.no_snapshot,
+        max_snapshot_entries=args.max_snapshot_entries,
     )
 
     # 等待设备执行结束
-    torch.cuda.synchronize()
+    if torch.device(args.device).type == "cuda":
+        torch.cuda.synchronize(args.device)
 
     # 获取结果
-    warmup_iteration_durations: List[IterationDuration] = []
-    for warmup_iteration_event_pair in warmup_iteration_event_pairs:
-        warmup_iteration_durations.append(IterationDuration(
-            all=warmup_iteration_event_pair.all_event_pair.start_event.elapsed_time(warmup_iteration_event_pair.all_event_pair.end_event),
-            forward=warmup_iteration_event_pair.forward_event_pair.start_event.elapsed_time(warmup_iteration_event_pair.forward_event_pair.end_event),
-            backward=warmup_iteration_event_pair.backward_event_pair.start_event.elapsed_time(warmup_iteration_event_pair.backward_event_pair.end_event),
-            optimize=warmup_iteration_event_pair.optimize_event_pair.start_event.elapsed_time(warmup_iteration_event_pair.optimize_event_pair.end_event)
-        ))
-
-    iteration_durations: List[IterationDuration] = []
-    for iteration_event_pair in iteration_event_pairs:
-        iteration_durations.append(IterationDuration(
-            all=iteration_event_pair.all_event_pair.start_event.elapsed_time(iteration_event_pair.all_event_pair.end_event),
-            forward=iteration_event_pair.forward_event_pair.start_event.elapsed_time(iteration_event_pair.forward_event_pair.end_event),
-            backward=iteration_event_pair.backward_event_pair.start_event.elapsed_time(iteration_event_pair.backward_event_pair.end_event),
-            optimize=iteration_event_pair.optimize_event_pair.start_event.elapsed_time(iteration_event_pair.optimize_event_pair.end_event)
-        ))
+    warmup_iteration_durations = [
+        IterationDuration.from_events(events) for events in warmup_iteration_event_pairs
+    ]
+    iteration_durations = [
+        IterationDuration.from_events(events) for events in iteration_event_pairs
+    ]
 
     # 将结果转换成可输出格式
     result_for_output = {

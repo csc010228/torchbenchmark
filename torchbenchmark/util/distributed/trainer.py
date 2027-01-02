@@ -13,6 +13,7 @@ from torchbenchmark.util.e2emodel import E2EBenchmarkModel, nested
 
 class Trainer:
     DEFAULT_MEASURE_ITERATIONS = 10
+    iteration_hooks = None
 
     def __init__(self, args, model_class, mode="SPMD", model_args=None):
         self.args = args
@@ -86,6 +87,30 @@ class Trainer:
     def _memory_context(self):
         return nullcontext()
 
+    def _run_iteration(self, batch, phase, index, events=None):
+        hooks = self.iteration_hooks
+        iteration = (
+            hooks.iteration(index, phase, "train", self.rank) if hooks else nullcontext()
+        )
+        stage = hooks.stage if hooks else nullcontext
+        with iteration:
+            if events:
+                events[0].record()
+            with stage("forward"):
+                loss = self.e2e_benchmark.run_forward(batch)
+
+            if events:
+                events[1].record()
+            with stage("backward"):
+                self.e2e_benchmark.run_backward(loss)
+
+            if events:
+                events[2].record()
+            with stage("optimize"):
+                self.e2e_benchmark.run_optimizer_step()
+            if events:
+                events[3].record()
+
     def measure(self):
         niters = self.DEFAULT_MEASURE_ITERATIONS
         # TODO: using dummy data for now to rule out dataloader delays
@@ -94,11 +119,9 @@ class Trainer:
         ######################################
         # 1. warming up CUDACachingAllocator #
         ######################################
-        for _ in range(self.DEFAULT_MEASURE_ITERATIONS):
+        for i in range(niters):
             with nested(*self.e2e_benchmark.run_contexts):
-                loss = self.e2e_benchmark.run_forward(batch)
-                self.e2e_benchmark.run_backward(loss)
-                self.e2e_benchmark.run_optimizer_step()
+                self._run_iteration(batch, "warmup", i)
 
         # wait for all pending CUDA ops to finish
         torch.cuda.synchronize(device=self.local_rank)
@@ -114,16 +137,10 @@ class Trainer:
         events_post_opt = [Event(enable_timing=True) for _ in range(niters)]
         with nested(*self.e2e_benchmark.run_contexts), self._memory_context() as sample:
             for i in range(niters):
-                events_pre_fwd[i].record()
-                loss = self.e2e_benchmark.run_forward(batch)
-
-                events_pre_bwd[i].record()
-                self.e2e_benchmark.run_backward(loss)
-
-                events_pre_opt[i].record()
-                self.e2e_benchmark.run_optimizer_step()
-
-                events_post_opt[i].record()
+                events = (
+                    events_pre_fwd[i], events_pre_bwd[i], events_pre_opt[i], events_post_opt[i]
+                )
+                self._run_iteration(batch, "measure", i, events)
                 if sample is not None:
                     sample()
 
@@ -177,9 +194,7 @@ class Trainer:
                 ),
             ):
                 for i in range(niters):
-                    loss = self.e2e_benchmark.run_forward(batch)
-                    self.e2e_benchmark.run_backward(loss)
-                    self.e2e_benchmark.run_optimizer_step()
+                    self._run_iteration(batch, "profile", i)
 
         # wait for all pending CUDA ops to finish
         torch.cuda.synchronize(device=self.local_rank)

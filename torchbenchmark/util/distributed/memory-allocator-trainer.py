@@ -7,7 +7,11 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torchbenchmark.util.e2emodel import E2EBenchmarkModel
+from torchbenchmark.util.memory_allocator import install_allocator
+
 from .trainer import Trainer
+
+allocator_benchmark = importlib.import_module("userbenchmark.memory-allocator")
 
 
 class ArgumentError(Exception):
@@ -29,8 +33,9 @@ class MemoryAllocatorTrainer(Trainer):
         self.extract_model_args()
 
         # 指定的 memory allocator
-        if self.allocator:
-            torch.cuda.memory.change_current_allocator(torch.cuda.memory.CUDAPluggableAllocator(str(self.allocator), self.malloc_func, self.free_func))
+        self.iteration_hooks = install_allocator(
+            self.allocator, self.malloc_func, self.free_func
+        )
 
         self.local_rank = int(os.getenv("LOCAL_RANK", -1))
         self.setup()
@@ -69,19 +74,21 @@ class MemoryAllocatorTrainer(Trainer):
         # 多机共享目录时，只有全局 rank 在所有节点间唯一。
         output = path.with_name(f"{path.stem}.rank{self.rank}.json")
         gpu = torch.cuda.get_device_properties(self.local_rank)
-        consume = importlib.import_module("userbenchmark.memory-consume.run")
-        return consume.memory_report(
+        return allocator_benchmark.memory_report(
             output,
             self.model_class.__module__.split(".")[-1],
             self.e2e_benchmark.batch_size,
             self.DEFAULT_MEASURE_ITERATIONS,
+            device=f"cuda:{self.local_rank}",
+            save_snapshot=not self.no_snapshot,
+            max_entries=self.max_snapshot_entries,
             metadata={
                 "rank": self.rank,
                 "local_rank": self.local_rank,
                 "world_size": dist.get_world_size(),
                 "hostname": socket.gethostname(),
                 "gpu": gpu.name,
-                "gpu_uuid": str(gpu.uuid),
+                "gpu_uuid": str(gpu.uuid) if hasattr(gpu, "uuid") else None,
                 "distributed": self.args.distributed,
             },
         )
@@ -97,7 +104,7 @@ class MemoryAllocatorTrainer(Trainer):
         parser.add_argument("-ff",  "--free-func",    type=str,  default=None)
         parser.add_argument("-b",   "--batch-size",   type=int,  default=None)
         parser.add_argument("-i",   "--iterations",   type=int,  default=None)
-        parser.add_argument("--memory-consume-output", type=Path)
+        allocator_benchmark.add_memory_args(parser)
 
         parsed, self.model_args = parser.parse_known_args(self.model_args)
 
@@ -121,6 +128,8 @@ class MemoryAllocatorTrainer(Trainer):
         self.free_func    = parsed.free_func
         self.batch_size   = parsed.batch_size
         self.memory_consume_output = parsed.memory_consume_output
+        self.no_snapshot = parsed.no_snapshot
+        self.max_snapshot_entries = parsed.max_snapshot_entries
         if parsed.iterations is not None:
             if parsed.iterations < 1:
                 raise ArgumentError("--iterations must be positive")
